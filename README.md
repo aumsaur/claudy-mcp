@@ -48,3 +48,7 @@ Art is generated via the [PixelLab](https://pixellab.ai) API. If regenerating as
 - `PetOverlay.exe` holds a file lock while running — kill any running instances before rebuilding (`taskkill /IM PetOverlay.exe /F`).
 - Editing `index.js` requires a full Claude Code restart before a live `ask_user` call picks up the change.
 - The pet self-closes a few seconds after its parent Claude Code process exits, so it doesn't linger as an orphan.
+
+## License
+
+[MIT](LICENSE)
