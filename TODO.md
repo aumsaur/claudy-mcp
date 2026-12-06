@@ -552,7 +552,8 @@ later. A pending `ask_user` still wins: `ShowPromptAsync` closes the rename
 box, and `TryShowCasualBubble` skips while it's open so a mood bubble can't
 cover what's being typed.
 
-**Persistence:** `PetNames.cs`, a `%APPDATA%\Claudy\names.json` map keyed by
+**Persistence** (superseded by `PetPrefs.cs` / `prefs.json`, see #15):
+`PetNames.cs`, a `%APPDATA%\Claudy\names.json` map keyed by
 session cwd - each project keeps its own pet name. Without it a rename would
 be forgotten almost immediately, since every session spawns a fresh pet.
 Submitting an empty box clears the override and restores the folder-derived
@@ -828,3 +829,137 @@ front/back).
   checked clean. Talk frames were only inspected as sprites. Gotcha: test
   pets socialize with any running pet, and the reaction mood outranks a
   forced mood or walk, so a capture can show the wrong state - rerun it.
+
+## 15. Per-folder name + skin persistence — DONE 2026-12-05
+
+User report: every new session's pet came back with the folder name and the
+base skin. The skin was never saved anywhere (`SelectSkin` only set
+`_currentSkin`); the name was meant to be (#9), but on this machine
+`%APPDATA%\Claudy\names.json` did not exist at all.
+
+**The name code was not broken.** A harness that constructs the real
+`MainWindow` in-process, opens the real `RenameWindow`, clicks Save via
+`RaiseEvent`, then constructs a second `MainWindow` for the same cwd got the
+new name back. The MCP node and the pet both run at medium integrity, not
+restricted, not packaged, so it isn't an `%APPDATA%` write block either. Why
+the file was missing is still unexplained (never saved on this machine, or
+deleted later). That is the reason for the logging below.
+
+`PetPrefs.cs` replaces `PetNames.cs`: `%APPDATA%\Claudy\prefs.json`,
+`{ "<cwd>": { "name": ..., "skin": ... } }`, keyed by session cwd with the
+same normalization (lower-case, trailing slash trimmed). That cwd is the root
+folder Claude Code was started in, which `index.js` already passes as
+`--session-cwd`, so `index.js` is unchanged and no Claude Code restart is
+needed. Store kept out of the project folder on purpose, since a file there
+would show up untracked in every repo.
+
+- **Skin**: `SelectSkin` saves the skin name; `LoadSprites` applies the saved
+  one once `_skins` is built, falling back to Base if that folder no longer
+  exists. Picking Base clears the override, mirroring an empty rename.
+  `_skins` is now case-insensitive.
+- **New file, not a new schema in `names.json`**: the old reader's catch-all
+  would have parsed an object-valued file as "empty" and the next write would
+  have wiped everything. `names.json` is read only while `prefs.json` doesn't
+  exist, and its names fold in on the first write.
+- **Failures are logged, not swallowed**: `%APPDATA%\Claudy\prefs.log`. If
+  "it doesn't persist" comes back, read that first. Writes go to a temp file
+  plus `File.Move(overwrite)`, so a concurrent pet never reads a half-written
+  file. A file that exists but can't be read right now aborts the write
+  rather than clobbering other projects. A file that isn't valid JSON is moved
+  to `prefs.json.bad-<stamp>` and saving carries on.
+- **Verified** with that harness against a `-o` scratch build: legacy name
+  loads; rename + skin survive a fresh pet (cwd given in different case with
+  a trailing slash); clearing both removes the entry; a missing skin falls
+  back to Base; a corrupt file is set aside, logged, and saving still works.
+  Test keys were removed from the real store afterwards. Not yet checked
+  through a real `ask_user`-spawned pet. The running pets hold
+  `bin/Release`, so the user rebuilds after closing them.
+
+## 16. Manual summon — DONE 2026-12-05
+
+User ask: a command to bring the pet on screen on demand, still tied to the
+session so that session's `ask_user` prompts go to it, and at most one pet
+per session ("if same session already summon ... say I'm already here").
+
+- **`summon` tool + `summon` prompt in `index.js`**. Claude Code lists the
+  prompt as `/mcp__ask-user__summon`; it tells the model to call the tool.
+  The tool runs inside the session's own MCP server, so it uses the same
+  `PIPE_NAME` as `ask_user`. That makes "same session" automatic, with nothing
+  to look up.
+- **One per session**: `connectToPetOrLaunch()` connects before it ever
+  launches, so a running pet is found, not duplicated, and the per-pipe mutex
+  in `App` already turns away a second launch. It now returns
+  `{ socket, launched }`. `requestViaPet()` takes a request *builder* so the
+  summon can say `fresh: launched`: whether this call started the pet is only
+  known after connecting. The first version sent a constant request, and a
+  freshly launched pet answered "already here".
+- **Pipe protocol**: `PromptRequest.Type` (`"summon"`, or absent for a
+  prompt) and `Fresh`. `HandlePipeRequestAsync` routes by type. The reply is
+  `status: summoned | already_here | fenced`, with `answer` set to the name.
+  The summon request also carries a `question` and an 8s timeout. Only a
+  pet built before this change reads those: it shows a short "rebuild" card
+  instead of a blank five-minute prompt, and the tool says so.
+- **Behaviour**: a pet launched by a summon gets `--summoned 1` and starts
+  mid-screen (`GetScreenCenterPosition`, primary work area). Home
+  (`_restPosition`) stays the corner slot. A pet that's already running gets
+  `PetMode.Summoned`: it walks to the middle at 10 px/tick (2.5x normal,
+  about 5s from the corner), then `CallOutToSummoner` faces front with the
+  happy expression and calls out. That pushes the wander/social timers out
+  6s: they have usually expired during the walk, and the first version
+  strolled off on the very next tick. A fenced pet doesn't move (#17).
+  Topmost is re-asserted on every summon.
+- `CLAUDY_PET_EXE` env override for the exe path, so the real MCP server
+  can be tested against a `-o` scratch build while running pets lock
+  `bin/Release`.
+- **Verified** end to end: an MCP client (`StdioClientTransport`) spawned
+  `node index.js` with that override. Tools and prompt are listed. An
+  `ask_user` pet in the corner walks to the centre on summon, and a repeat
+  summon keeps one pet. A summon launch starts centred with `--summoned 1`.
+  Pets self-close when the client closes. Screenshots checked both
+  call-outs. Not yet run through a real Claude Code slash command, which
+  needs a Claude Code restart for the new `index.js`.
+
+## 17. Fence — DONE 2026-12-05
+
+Radial item **Fence** (new `menu/fence.png`, drawn locally with PIL) and a
+tray "Fence on/off". The item toggles: draw when there's none, remove when
+there is one.
+
+- `FenceDrawOverlay`: drag a rectangle; Esc or right-click cancels. Same
+  pattern as `PlacementOverlay` (virtual-screen span, `CaptureMouse` on
+  Loaded, cancel on lost capture).
+- `FenceWindow`: rails + posts, Topmost, kept behind the pet with
+  `PlaceWindowBehind`, and click-through via `WS_EX_TRANSPARENT`.
+  `IsHitTestVisible` alone still lets the OS route clicks on painted pixels
+  of a layered window to it.
+- **Fit rules** (`OnFenceDrawn`): the window is 140 around a 128 sprite, and
+  no skin's art reaches the outer ~10 (`FenceBodyInset`). So "fits" means
+  120x120: the window may overhang the rails by 10, and the visible pet
+  walks right up to them. Too small: scared "I can't even fit in that!" and
+  no fence. Fits but under 2x its size either way: cramped, so it sulks.
+  No skin has a sad sprite, so sad is turning its back (north, the eating
+  pose), and half its mood bubbles become cramped lines. Otherwise "My own
+  little yard!".
+- **Confinement**: `StepToward` clamps every target into `GetMoveBounds()`,
+  so arrival happens at the rails instead of never. `ApplySeparation` and
+  `StartWander` clamp to the same bounds. `WalkBackIntoFence()` runs early
+  in `Tick` and, when the pet is outside (fenced from afar or dragged out),
+  walks it back in before anything else. It is skipped while `_dragging`
+  (set around the modal `DragMove`). Socialising never starts while fenced,
+  and one in progress is dropped. A ball that comes to rest, or food placed,
+  out of reach gets a "can't reach it" and is dropped; food near the rails
+  is eaten through them.
+- Not persisted: the fence lives and dies with the pet.
+- **Verified** with the in-process harness (#15) against the scratch build,
+  24/24:
+  - too small rejected; cramped sulks; roomy is happy
+  - it walks into a fence drawn away from it, and back in after being moved out
+  - zero frames outside the bounds over 8s of forced wander/follow
+  - a fenced summon stays put; out-of-reach food is dropped, in-reach food is eaten
+  - unfenced, summon reaches the centre and holds there for 3s
+
+  Screenshots checked the fence art and the sulk. The drag itself was driven
+  once with synthetic input (`SetProcessDPIAware`, `SetCursorPos` +
+  `mouse_event`, after checking with `WindowFromPoint` that the overlay was
+  under the cursor). The rectangle came back exactly as dragged and the overlay
+  closed. Not yet drawn by hand inside the real pet.

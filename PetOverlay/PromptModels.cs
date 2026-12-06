@@ -4,6 +4,16 @@ namespace PetOverlay;
 
 public class PromptRequest
 {
+    // Absent (or "prompt") is an ask_user question; "summon" is the manual
+    // "come on screen" request, which carries no question at all.
+    [JsonPropertyName("type")]
+    public string? Type { get; set; }
+
+    // Summon only: index.js just launched this pet for it, as opposed to finding
+    // one already running for the session.
+    [JsonPropertyName("fresh")]
+    public bool Fresh { get; set; }
+
     [JsonPropertyName("question")]
     public string Question { get; set; } = "";
 

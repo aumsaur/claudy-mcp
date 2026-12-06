@@ -19,6 +19,7 @@ public enum PetMode
     ReturningHome,
     Socializing,
     Wandering,
+    Summoned, // walking to the middle of the screen after a summon
 }
 
 public partial class MainWindow : Window
@@ -47,7 +48,8 @@ public partial class MainWindow : Window
     private readonly PipeServer _pipeServer;
     private SkinDef _baseSkin = null!; // set in LoadSprites(), before which ApplySprite() no-ops
     private SkinDef _currentSkin = null!;
-    private readonly Dictionary<string, SkinDef> _skins = new(); // "Base" + anything found under skins/
+    private readonly Dictionary<string, SkinDef> _skins = new(StringComparer.OrdinalIgnoreCase); // "Base" + anything found under skins/
+    private readonly string? _savedSkinName; // this folder's last pick, applied once LoadSprites() has the skins
     private readonly List<(DateTime Time, double X)> _patSamples = new();
     private readonly Random _rng = new();
 
@@ -78,6 +80,18 @@ public partial class MainWindow : Window
     private DateTime _eatingUntil = DateTime.MinValue;
 
     private PlacementOverlay? _placementOverlay;
+
+    // Fence: a rectangle the user drew that the pet stays inside. The window is
+    // the source of truth for "fenced or not"; _fenceCramped picks the sulky lines.
+    private FenceWindow? _fenceWindow;
+    private FenceDrawOverlay? _fenceDrawOverlay;
+    private bool _fenceCramped;
+    private bool _dragging;
+
+    // Summon: a pet launched by one starts mid-screen instead of in its corner,
+    // and one already running walks to _summonTarget before calling out.
+    private readonly bool _startSummoned;
+    private Point _summonTarget;
 
     private string _displayName;
     private readonly string _defaultName;
@@ -111,21 +125,33 @@ public partial class MainWindow : Window
     private string _facing = "south";
     private double _phase;
 
-    public MainWindow(string pipeName, string displayName, int parentPid, string sessionCwd)
+    public MainWindow(string pipeName, string displayName, int parentPid, string sessionCwd, bool startSummoned = false)
     {
         InitializeComponent();
 
         _defaultName = displayName;
         // Before CreateTrayIcon/the nameplate read it: a name the user set by hand in
-        // an earlier session for this same folder wins over the folder-derived default.
-        _displayName = PetNames.Load(sessionCwd) ?? displayName;
+        // an earlier session for this same folder wins over the folder-derived default,
+        // and so does the skin they last picked there.
+        var prefs = PetPrefs.Load(sessionCwd);
+        _displayName = prefs.Name ?? displayName;
+        _savedSkinName = prefs.Skin;
         _parentPid = parentPid;
         _sessionCwd = sessionCwd;
+        _startSummoned = startSummoned;
 
         Loaded += (_, _) =>
         {
             PositionBottomRight();
+            // Home stays the corner slot either way; a summoned pet just starts
+            // out in the middle and drifts back there after its next outing.
             _restPosition = new Point(Left, Top);
+            if (_startSummoned)
+            {
+                var center = GetScreenCenterPosition();
+                Left = center.X;
+                Top = center.Y;
+            }
             LoadSprites();
             _nameplate = new Nameplate(_displayName, GetNameplateAnchorPoint());
             _nameplate.Show();
@@ -133,7 +159,14 @@ public partial class MainWindow : Window
             _nextMoodCheck = DateTime.UtcNow.AddSeconds(_rng.Next(30, 60));
         };
 
-        MouseLeftButtonDown += (_, _) => DragMove();
+        // DragMove is modal until release; the flag keeps the fence from
+        // tugging the pet back mid-drag (it walks back in once let go).
+        MouseLeftButtonDown += (_, _) =>
+        {
+            _dragging = true;
+            try { DragMove(); }
+            finally { _dragging = false; }
+        };
         MouseRightButtonUp += (_, _) => ShowRadialMenu();
         PreviewMouseMove += OnPetMouseMove;
 
@@ -143,7 +176,7 @@ public partial class MainWindow : Window
 
         CreateTrayIcon();
 
-        _pipeServer = new PipeServer(pipeName, ShowPromptAsync);
+        _pipeServer = new PipeServer(pipeName, HandlePipeRequestAsync);
         _pipeServer.Start();
 
         Closed += (_, _) =>
@@ -154,6 +187,8 @@ public partial class MainWindow : Window
             _ballMarker?.Close();
             _foodMarker?.Close();
             _placementOverlay?.Close();
+            _fenceDrawOverlay?.Close();
+            _fenceWindow?.Close();
             _renameWindow?.Close();
             _pulseHud?.Close();
             _nameplate?.Close();
@@ -230,7 +265,11 @@ public partial class MainWindow : Window
             if (isBase) _baseSkin = skin;
         }
 
-        _currentSkin = _baseSkin;
+        // A saved skin whose folder has since been removed or renamed just falls
+        // back to the base look; the stale entry is overwritten on the next pick.
+        _currentSkin = _savedSkinName is not null && _skins.TryGetValue(_savedSkinName, out var saved)
+            ? saved
+            : _baseSkin;
         PetImage.Source = _currentSkin.Sprites["south"];
     }
 
@@ -318,6 +357,8 @@ public partial class MainWindow : Window
 
         if (_activeBubble is PromptWindow) return; // freeze movement while a real question is pending
 
+        if (WalkBackIntoFence()) return;
+
         // Skip while actively socializing - the approach logic already stops at a
         // deliberate close distance, and separation would just fight it the whole way.
         if (_mode != PetMode.Socializing) ApplySeparation();
@@ -377,6 +418,11 @@ public partial class MainWindow : Window
 
             case PetMode.Wandering:
                 StepToward(_wanderTarget, arrivalMode: PetMode.Idle);
+                break;
+
+            case PetMode.Summoned:
+                StepToward(_summonTarget, arrivalMode: PetMode.Idle, speed: 10);
+                if (_mode == PetMode.Idle) CallOutToSummoner("I'm already here! 👋");
                 break;
 
             case PetMode.Idle:
@@ -467,10 +513,10 @@ public partial class MainWindow : Window
 
         if (pushX == 0 && pushY == 0) return;
 
-        var working = SystemParameters.WorkArea;
+        var bounds = GetMoveBounds();
         const double maxNudge = 3.0; // px/tick - gentle, doesn't fight normal movement
-        Left = Math.Clamp(Left + (pushX * maxNudge), working.Left, working.Right - Width);
-        Top = Math.Clamp(Top + (pushY * maxNudge), working.Top, working.Bottom - Height);
+        Left = Math.Clamp(Left + (pushX * maxNudge), bounds.Left, bounds.Right);
+        Top = Math.Clamp(Top + (pushY * maxNudge), bounds.Top, bounds.Bottom);
     }
 
     // ---- socializing (prank / hang out with other Claudy instances) ----
@@ -478,6 +524,7 @@ public partial class MainWindow : Window
     private void MaybeInitiateSocial()
     {
         if (DateTime.UtcNow < _nextSocialCheck) return;
+        if (_fenceWindow != null) return; // can't go visiting from inside a pen (siblings can still come to it)
 
         var candidates = new List<PetRegistry.SiblingInfo>();
         foreach (var s in _siblingPositions)
@@ -518,6 +565,14 @@ public partial class MainWindow : Window
 
     private void TickSocial()
     {
+        // Fenced in mid-approach: the clamped walk would never get close enough
+        // to count as arrived, so drop the visit instead of pacing the fence forever.
+        if (_fenceWindow != null)
+        {
+            _mode = PetMode.Idle;
+            return;
+        }
+
         PetRegistry.SiblingInfo? target = null;
         foreach (var s in _siblingPositions)
         {
@@ -596,8 +651,13 @@ public partial class MainWindow : Window
         }
     }
 
-    private void StepToward(Point target, PetMode? arrivalMode = null)
+    // Every deliberate walk funnels through here, so this is where a fence bites:
+    // the target is pulled inside it first, which also makes arrival happen at the
+    // fence edge rather than never.
+    private void StepToward(Point target, PetMode? arrivalMode = null, double speed = 4.0)
     {
+        if (_fenceWindow != null) target = ClampToMoveBounds(target);
+
         double dx = target.X - Left;
         double dy = target.Y - Top;
         double dist = Math.Sqrt((dx * dx) + (dy * dy));
@@ -611,7 +671,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        double step = Math.Min(4.0, dist);
+        double step = Math.Min(speed, dist);
         Left += (dx / dist) * step;
         Top += (dy / dist) * step;
         _lastStepAt = DateTime.UtcNow;
@@ -756,13 +816,13 @@ public partial class MainWindow : Window
     // across the desktop instead of a pet mooching around its own corner.
     private void StartWander()
     {
-        var working = SystemParameters.WorkArea;
         var angle = _rng.NextDouble() * Math.PI * 2;
         var distance = 90 + (_rng.NextDouble() * 190);
 
-        var target = new Point(
-            Math.Clamp(Left + (Math.Cos(angle) * distance), working.Left, working.Right - Width),
-            Math.Clamp(Top + (Math.Sin(angle) * distance), working.Top, working.Bottom - Height));
+        // On-screen, or inside the fence when there is one.
+        var target = ClampToMoveBounds(new Point(
+            Left + (Math.Cos(angle) * distance),
+            Top + (Math.Sin(angle) * distance)));
 
         // Clamping can pin the target straight back onto the pet - it's already in
         // a corner and rolled a heading that leaves the screen. Skip rather than
@@ -897,7 +957,8 @@ public partial class MainWindow : Window
         }
 
         _ballMarker.MoveTo(pos);
-        StepToward(new Point(pos.X - (Width / 2), pos.Y - (Height / 2)));
+        var chaseTarget = new Point(pos.X - (Width / 2), pos.Y - (Height / 2));
+        StepToward(chaseTarget);
 
         double dx = (Left + (Width / 2)) - pos.X;
         double dy = (Top + (Height / 2)) - pos.Y;
@@ -906,6 +967,13 @@ public partial class MainWindow : Window
         if (closeEnough && slowEnough)
         {
             CatchBall();
+        }
+        else if (slowEnough && _fenceWindow != null && !CanReachFromFence(chaseTarget, 50))
+        {
+            // Came to rest outside the pen - waiting for it would be forever.
+            _mode = PetMode.Idle;
+            EndBallCatch();
+            TryShowCasualBubble("I can't reach it from in here... 😳", TimeSpan.FromSeconds(3), "scared");
         }
     }
 
@@ -969,6 +1037,19 @@ public partial class MainWindow : Window
         if (!_reachedFood)
         {
             var target = new Point(_foodPos.X - (Width / 2), _foodPos.Y - (Height / 2));
+            if (_fenceWindow != null)
+            {
+                if (!CanReachFromFence(target, 40))
+                {
+                    EndFoodEating();
+                    _mode = PetMode.Idle;
+                    TryShowCasualBubble("The food's outside my fence... 😳", TimeSpan.FromSeconds(3), "scared");
+                    return;
+                }
+                // Close enough to the edge to eat through the rails: aim for the
+                // clamped spot so the arrival check below can actually succeed.
+                target = ClampToMoveBounds(target);
+            }
             StepToward(target);
 
             double dx = target.X - Left;
@@ -1008,8 +1089,31 @@ public partial class MainWindow : Window
         if (DateTime.UtcNow < _nextMoodCheck) return;
         _nextMoodCheck = DateTime.UtcNow.AddSeconds(_rng.Next(90, 180));
         if (_activeBubble != null) return;
+
+        if (_fenceCramped && _rng.NextDouble() < 0.5)
+        {
+            TryShowCasualBubble(CrampedMoods[_rng.Next(CrampedMoods.Length)], TimeSpan.FromSeconds(4));
+            Sulk();
+            return;
+        }
+
         var (text, mood) = Moods[_rng.Next(Moods.Length)];
         TryShowCasualBubble(text, TimeSpan.FromSeconds(4), mood);
+    }
+
+    // There's no sad sprite in any skin, so "sad" is the pet turning its back -
+    // the same north-facing pose eating uses, held until its next step.
+    private static readonly string[] CrampedMoods =
+    {
+        "It's so cramped in here...",
+        "Can I have a bigger yard? 🥱",
+        "I can barely turn around in here...",
+    };
+
+    private void Sulk()
+    {
+        _facing = "north";
+        ApplySprite();
     }
 
     private Point GetPetAnchorPoint() => new(Left + (Width / 2), Top + BodyBob.Y);
@@ -1034,6 +1138,192 @@ public partial class MainWindow : Window
         };
         _activeBubble = bubble;
         bubble.Show();
+    }
+
+    private Task<PromptResponse> HandlePipeRequestAsync(PromptRequest request) =>
+        string.Equals(request.Type, "summon", StringComparison.OrdinalIgnoreCase)
+            ? HandleSummonAsync(request.Fresh)
+            : ShowPromptAsync(request);
+
+    // The manual "summon" from the session's slash command. It arrives over this
+    // session's own pipe, so whichever pet answers it is by construction the one
+    // the session's ask_user calls go to, and there can't be a second: index.js
+    // only launches when nothing answers the pipe, and the per-pipe mutex in App
+    // turns away a duplicate anyway. So a repeat summon just gets a wave from the
+    // pet that's already here.
+    //
+    // A fresh pet was launched with --summoned and is already mid-screen, so it
+    // just greets. One already running walks to the middle first and calls out
+    // when it gets there (Tick's Summoned case) - unless it's fenced in, in which
+    // case it stays put and calls out from its pen.
+    private async Task<PromptResponse> HandleSummonAsync(bool fresh)
+    {
+        var status = fresh ? "summoned" : "already_here";
+
+        // A just-launched pet can get this before its Loaded handler has positioned
+        // it and loaded the sprites; ApplicationIdle runs after Loaded has.
+        await Dispatcher.InvokeAsync(() =>
+        {
+            // Something else may have gone topmost over it since it was shown.
+            Topmost = false;
+            Topmost = true;
+
+            if (fresh)
+            {
+                CallOutToSummoner("Hi! I'm here 👋");
+                return;
+            }
+
+            if (_fenceWindow != null)
+            {
+                status = "fenced";
+                CallOutToSummoner("I'm right here, in my pen! 👋");
+                return;
+            }
+
+            EndAllToys();
+            _summonTarget = GetScreenCenterPosition();
+            _mode = PetMode.Summoned;
+            // No mood here: an expression would freeze it facing south mid-walk.
+            TryShowCasualBubble("Coming!", TimeSpan.FromSeconds(1.5));
+        }, DispatcherPriority.ApplicationIdle);
+
+        return new PromptResponse { Status = status, Answer = _displayName };
+    }
+
+    // Face the user (the happy expression is front-facing) and say so - and stay
+    // put while saying it: the wander/social timers have usually run out during
+    // the walk over, so without the hold it would stroll off on the very next tick.
+    private void CallOutToSummoner(string text)
+    {
+        _mode = PetMode.Idle;
+        var hold = DateTime.UtcNow.AddSeconds(6);
+        if (_nextWanderCheck < hold) _nextWanderCheck = hold;
+        if (_nextSocialCheck < hold) _nextSocialCheck = hold;
+        Bounce();
+        TryShowCasualBubble(text, TimeSpan.FromSeconds(3.5), "happy");
+    }
+
+    // Window position that centers the pet in the primary work area.
+    private Point GetScreenCenterPosition()
+    {
+        var working = SystemParameters.WorkArea;
+        return new Point(
+            working.Left + ((working.Width - Width) / 2),
+            working.Top + ((working.Height - Height) / 2));
+    }
+
+    // ---- fence ----
+
+    // The window is 140 square around a 128 sprite, and no skin's art reaches the
+    // outer ~10 of that, so this much of the window may overhang the fence: the
+    // visible pet can walk right up to the rails, and "fits" means the art fits.
+    private const double FenceBodyInset = 10;
+
+    private double BodyWidth => Width - (2 * FenceBodyInset);
+    private double BodyHeight => Height - (2 * FenceBodyInset);
+
+    // Allowed range for the window's top-left: inside the fence when there is
+    // one, otherwise fully on the primary work area.
+    private Rect GetMoveBounds()
+    {
+        if (_fenceWindow is { } fence)
+        {
+            var a = fence.Area;
+            return new Rect(
+                new Point(a.Left - FenceBodyInset, a.Top - FenceBodyInset),
+                new Point(a.Right - Width + FenceBodyInset, a.Bottom - Height + FenceBodyInset));
+        }
+
+        var working = SystemParameters.WorkArea;
+        return new Rect(
+            new Point(working.Left, working.Top),
+            new Point(Math.Max(working.Left, working.Right - Width), Math.Max(working.Top, working.Bottom - Height)));
+    }
+
+    private Point ClampToMoveBounds(Point p)
+    {
+        var b = GetMoveBounds();
+        return new Point(Math.Clamp(p.X, b.Left, b.Right), Math.Clamp(p.Y, b.Top, b.Bottom));
+    }
+
+    private bool CanReachFromFence(Point windowTarget, double reach) =>
+        (ClampToMoveBounds(windowTarget) - windowTarget).Length <= reach;
+
+    // Outside its fence (just fenced from afar, or dragged out by hand): walk
+    // straight back in before doing anything else. Not while still being dragged.
+    private bool WalkBackIntoFence()
+    {
+        if (_fenceWindow == null || _dragging) return false;
+
+        var here = new Point(Left, Top);
+        var inside = ClampToMoveBounds(here);
+        if ((inside - here).Length < 0.5) return false;
+
+        StepToward(inside, speed: 8);
+        return true;
+    }
+
+    // One menu item: draws a fence when there's none, takes it down when there is.
+    private void ToggleFence()
+    {
+        if (_fenceWindow != null)
+        {
+            RemoveFence();
+            return;
+        }
+        if (_fenceDrawOverlay != null) return; // already drawing
+
+        TryShowCasualBubble("Drag a box to fence me in! 👉", TimeSpan.FromSeconds(4));
+        var overlay = new FenceDrawOverlay();
+        overlay.Drawn += OnFenceDrawn;
+        overlay.Cancelled += () => _fenceDrawOverlay = null;
+        _fenceDrawOverlay = overlay;
+        overlay.Show();
+    }
+
+    private void OnFenceDrawn(Rect area)
+    {
+        _fenceDrawOverlay = null;
+
+        if (area.Width < BodyWidth || area.Height < BodyHeight)
+        {
+            Bounce();
+            TryShowCasualBubble("Hey! I can't even fit in that! 😳", TimeSpan.FromSeconds(3.5), "scared");
+            return;
+        }
+
+        var fence = new FenceWindow(area);
+        fence.Show();
+        PlaceWindowBehind(fence, this);
+        _fenceWindow = fence;
+
+        // Outings that would now end at the rails instead of where they were headed.
+        if (_mode is PetMode.Socializing or PetMode.ReturningHome or PetMode.Summoned or PetMode.FollowingCursor)
+        {
+            _mode = PetMode.Idle;
+        }
+
+        // Fits, but not by much: under twice its own size either way.
+        _fenceCramped = area.Width < BodyWidth * 2 || area.Height < BodyHeight * 2;
+        if (_fenceCramped)
+        {
+            TryShowCasualBubble("Aww... it's so small in here...", TimeSpan.FromSeconds(3.5));
+            Sulk();
+        }
+        else
+        {
+            TryShowCasualBubble("My own little yard! ✨", TimeSpan.FromSeconds(3), "happy");
+        }
+    }
+
+    private void RemoveFence()
+    {
+        _fenceWindow?.Close();
+        _fenceWindow = null;
+        _fenceCramped = false;
+        Bounce();
+        TryShowCasualBubble("Free! 🎉", TimeSpan.FromSeconds(2.5), "happy");
     }
 
     public async Task<PromptResponse> ShowPromptAsync(PromptRequest request)
@@ -1203,6 +1493,12 @@ public partial class MainWindow : Window
             },
             new()
             {
+                SpritePath = System.IO.Path.Combine(menuIconsDir, "fence.png"),
+                Tooltip = _fenceWindow != null ? "Remove fence" : "Fence",
+                OnSelect = ToggleFence,
+            },
+            new()
+            {
                 SpritePath = System.IO.Path.Combine(menuIconsDir, "close.png"),
                 Tooltip = "Close",
                 OnSelect = () => System.Windows.Application.Current.Shutdown(),
@@ -1279,8 +1575,7 @@ public partial class MainWindow : Window
         var name = string.IsNullOrWhiteSpace(typed) ? _defaultName : typed;
         if (string.Equals(name, _displayName, StringComparison.Ordinal)) return;
 
-        if (string.IsNullOrWhiteSpace(typed)) PetNames.Clear(_sessionCwd);
-        else PetNames.Save(_sessionCwd, name);
+        PetPrefs.SaveName(_sessionCwd, string.IsNullOrWhiteSpace(typed) ? null : name);
 
         ApplyDisplayName(name);
         TryShowCasualBubble($"I'm {name} now! ✨", TimeSpan.FromSeconds(3), "happy");
@@ -1306,6 +1601,10 @@ public partial class MainWindow : Window
         if (!_skins.TryGetValue(name, out var skin)) return;
         _currentSkin = skin;
         ApplySprite();
+
+        // Remembered per folder like the name; picking Base drops the override
+        // rather than pinning it, the same way an empty rename does.
+        PetPrefs.SaveSkin(_sessionCwd, ReferenceEquals(skin, _baseSkin) ? null : skin.Name);
     }
 
     // There's no live channel for the pet to push a message into an idle Claude
@@ -1468,6 +1767,7 @@ public partial class MainWindow : Window
 
         menu.Items.Add("Call Claudy", null, (_, _) => Dispatcher.Invoke(() => StartFollowCursor(TimeSpan.FromSeconds(10))));
         menu.Items.Add("Rename...", null, (_, _) => Dispatcher.Invoke(new Action(ShowRenameDialog)));
+        menu.Items.Add("Fence on/off", null, (_, _) => Dispatcher.Invoke(new Action(ToggleFence)));
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("Exit", null, (_, _) => System.Windows.Application.Current.Shutdown());
 

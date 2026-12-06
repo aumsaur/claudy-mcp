@@ -4,7 +4,7 @@ A desktop pet overlay that acts as the UI for a human-in-the-loop MCP tool. When
 
 ## Components
 
-- **`index.js`** — Node MCP server ([`@modelcontextprotocol/sdk`](https://www.npmjs.com/package/@modelcontextprotocol/sdk), stdio transport). Registers one tool, `ask_user(question, kind: yesno|choice|text, options?, placeholder?, timeoutSeconds?)`. Each server process gets its own session id, named pipe, and pet instance, so multiple concurrent Claude Code sessions each get their own independently-clickable Claudy instead of sharing one.
+- **`index.js`** — Node MCP server ([`@modelcontextprotocol/sdk`](https://www.npmjs.com/package/@modelcontextprotocol/sdk), stdio transport). Registers `ask_user(question, kind: yesno|choice|text, options?, placeholder?, timeoutSeconds?)` and `summon()`, plus a `summon` prompt that Claude Code lists as the slash command `/mcp__ask-user__summon`. Each server process gets its own session id, named pipe, and pet instance, so multiple concurrent Claude Code sessions each get their own independently-clickable Claudy instead of sharing one.
 - **`PetOverlay/`** — the pet itself: a C# WPF app (net10.0-windows) that renders as a transparent, always-on-top desktop overlay and talks to `index.js` over a named pipe.
 - **`prompt.ps1`** — a plain PowerShell/WPF toast-style popup, used only as a fallback if the pet can't be reached.
 
@@ -23,7 +23,10 @@ A desktop pet overlay that acts as the UI for a human-in-the-loop MCP tool. When
 - Mood/expression bubbles, pat detection, and social interactions with other running Claudy instances (hangs out, pranks, pokes).
 - A Minecraft-style nameplate above/below the pet, renameable via the radial menu.
 - A reskin system (`Assets/claudy/skins/<name>/`) for swapping the whole sprite set — first alternate skin is a cat.
-- Right-click radial menu: Follow, Toy, Prompt, Clothing, Pulse, Rename, Close.
+- The name and skin you pick are remembered per project folder (`%APPDATA%\Claudy\prefs.json`), so the next session's pet comes back the same.
+- Right-click radial menu: Follow, Toy, Prompt, Clothing, Pulse, Rename, Fence, Close.
+- Summon: `/mcp__ask-user__summon` brings this session's pet on screen — the same pet its `ask_user` prompts go to. If none is running it appears in the middle of the screen; if one is, no second pet starts — it walks to the middle, faces you and says it's already here (or stays put and calls out if it's fenced in).
+- Fence: pick Fence and drag a box to pen the pet in; it walks inside and only wanders there. Too small to fit and it complains and refuses; it fits but is cramped and it sulks. Pick Fence again to take it down.
 - A Pulse HUD radial item showing live Claude Code usage stats.
 
 ## Setup
@@ -48,6 +51,7 @@ Art is generated via the [PixelLab](https://pixellab.ai) API. If regenerating as
 - `PetOverlay.exe` holds a file lock while running — kill any running instances before rebuilding (`taskkill /IM PetOverlay.exe /F`).
 - Editing `index.js` requires a full Claude Code restart before a live `ask_user` call picks up the change.
 - The pet self-closes a few seconds after its parent Claude Code process exits, so it doesn't linger as an orphan.
+- To try a build without stopping running pets, build elsewhere (`dotnet build -c Release -o <dir>`) and set `CLAUDY_PET_EXE` to that `PetOverlay.exe` in the MCP server's environment.
 
 ## License
 

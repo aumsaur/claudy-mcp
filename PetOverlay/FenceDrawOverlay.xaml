@@ -1,0 +1,19 @@
+<Window x:Class="PetOverlay.FenceDrawOverlay"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ResizeMode="NoResize"
+        Cursor="Cross"
+        WindowStartupLocation="Manual">
+    <!-- #01 alpha, not Transparent: same reason as PlacementOverlay - fully
+         alpha-0 pixels on a layered window don't reliably get mouse input. -->
+    <Canvas x:Name="RootCanvas" Background="#01FFFFFF">
+        <Rectangle x:Name="Preview" Visibility="Collapsed" IsHitTestVisible="False"
+                   Stroke="#E0C08A50" StrokeThickness="3" StrokeDashArray="4,3"
+                   Fill="#1AC08A50" RadiusX="6" RadiusY="6"/>
+    </Canvas>
+</Window>

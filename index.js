@@ -11,7 +11,11 @@ import { randomUUID } from "node:crypto";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROMPT_SCRIPT = path.join(__dirname, "prompt.ps1");
-const PET_EXE = path.join(__dirname, "PetOverlay", "bin", "Release", "net10.0-windows", "PetOverlay.exe");
+// CLAUDY_PET_EXE points at another build (e.g. one built with `dotnet build -o`
+// elsewhere), for testing while running pets hold a lock on bin/Release.
+const PET_EXE =
+    process.env.CLAUDY_PET_EXE ||
+    path.join(__dirname, "PetOverlay", "bin", "Release", "net10.0-windows", "PetOverlay.exe");
 const DEFAULT_TIMEOUT_SECONDS = 300;
 
 // One pipe (and one Claudy) per MCP server process, so concurrent Claude sessions
@@ -47,9 +51,12 @@ function connectPetPipe(timeoutMs) {
 // (maxNumberOfServerInstances: 1), so a probe connection racing its own teardown
 // against a second real connection can transiently fail with a busy pipe and
 // silently punt to the PowerShell fallback.
-async function connectToPetOrLaunch() {
+// Resolves to { socket, launched } - launched says whether this call had to start
+// the pet, which a summon reports back ("here now" vs "was already here").
+// extraArgs only apply when it does launch (a summon starts it mid-screen).
+async function connectToPetOrLaunch(extraArgs = []) {
     try {
-        return await connectPetPipe(1500);
+        return { socket: await connectPetPipe(1500), launched: false };
     } catch {
         // not running yet - fall through and try to launch it
     }
@@ -65,6 +72,7 @@ async function connectToPetOrLaunch() {
             "--display-name", DISPLAY_NAME,
             "--parent-pid", String(process.pid),
             "--session-cwd", SESSION_CWD,
+            ...extraArgs,
         ],
         { detached: true, stdio: "ignore", windowsHide: true }
     );
@@ -77,7 +85,7 @@ async function connectToPetOrLaunch() {
         await new Promise((r) => setTimeout(r, 300));
         if (spawnError) throw new Error(`could not launch pet: ${spawnError.message}`);
         try {
-            return await connectPetPipe(800);
+            return { socket: await connectPetPipe(800), launched: true };
         } catch {
             // keep waiting for it to come up
         }
@@ -85,11 +93,15 @@ async function connectToPetOrLaunch() {
     throw new Error("pet did not come up in time");
 }
 
-function runPromptViaPet(request, timeoutSeconds) {
+// One request line out, one response line back, over this session's own pipe.
+// Resolves to { response, launched }. request may be a function of { launched },
+// for a request that depends on whether this call had to start the pet.
+function requestViaPet(request, responseTimeoutMs, launchArgs = []) {
     return new Promise(async (resolve, reject) => {
         let socket;
+        let launched;
         try {
-            socket = await connectToPetOrLaunch();
+            ({ socket, launched } = await connectToPetOrLaunch(launchArgs));
         } catch (err) {
             return reject(err);
         }
@@ -101,7 +113,7 @@ function runPromptViaPet(request, timeoutSeconds) {
             settled = true;
             socket.destroy();
             reject(new Error("pet did not respond in time"));
-        }, (timeoutSeconds + 20) * 1000);
+        }, responseTimeoutMs);
 
         socket.on("data", (chunk) => {
             if (settled) return;
@@ -112,7 +124,7 @@ function runPromptViaPet(request, timeoutSeconds) {
             clearTimeout(safetyTimer);
             socket.end();
             try {
-                resolve(JSON.parse(buf.slice(0, nl)));
+                resolve({ response: JSON.parse(buf.slice(0, nl)), launched });
             } catch (err) {
                 reject(err);
             }
@@ -125,8 +137,14 @@ function runPromptViaPet(request, timeoutSeconds) {
             reject(err);
         });
 
-        socket.write(JSON.stringify(request) + "\n");
+        const payload = typeof request === "function" ? request({ launched }) : request;
+        socket.write(JSON.stringify(payload) + "\n");
     });
+}
+
+async function runPromptViaPet(request, timeoutSeconds) {
+    const { response } = await requestViaPet(request, (timeoutSeconds + 20) * 1000);
+    return response;
 }
 
 function runPromptViaPowerShell(request, timeoutSeconds) {
@@ -269,6 +287,101 @@ server.registerTool(
         }
         return { content: [{ type: "text", text: "User dismissed the prompt without answering." }] };
     }
+);
+
+// Manual summon. Goes over this session's own pipe like ask_user does, so the pet
+// that shows up is the very one this session's questions will go to - and since
+// it connects before it ever launches, a second summon finds the pet already
+// running instead of starting another (the pet's per-pipe mutex backs that up).
+async function summonPet() {
+    // The question/timeout only matter to a pet built before summon existed: it
+    // would read this as an ask_user prompt, so make that a short, readable one
+    // rather than a blank card left up for five minutes.
+    const request = ({ launched }) => ({
+        type: "summon",
+        fresh: launched,
+        question: "I'm here! (This pet is an older build - rebuild PetOverlay for the real summon.)",
+        kind: "yesno",
+        timeoutSeconds: 8,
+    });
+    let reply;
+    try {
+        reply = await requestViaPet(request, 15000, ["--summoned", "1"]);
+    } catch (err) {
+        return { isError: true, content: [{ type: "text", text: `Couldn't summon Claudy: ${err.message}` }] };
+    }
+
+    const { response, launched } = reply;
+    const name = response.answer || DISPLAY_NAME;
+    switch (response.status) {
+        case "summoned":
+            return { content: [{ type: "text", text: `Claudy ("${name}") is on screen now, in the middle.` }] };
+        case "already_here":
+            return {
+                content: [
+                    {
+                        type: "text",
+                        text: `This session's Claudy ("${name}") was already running, so no second one was started - it's walking to the middle of the screen to say hi.`,
+                    },
+                ],
+            };
+        case "fenced":
+            return {
+                content: [
+                    {
+                        type: "text",
+                        text: `This session's Claudy ("${name}") was already running and is fenced in, so it stayed in its pen and called out from there.`,
+                    },
+                ],
+            };
+        default:
+            return {
+                content: [
+                    {
+                        type: "text",
+                        text:
+                            `Claudy answered "${response.status}"${launched ? " right after launching" : ""} instead of a summon ` +
+                            "reply - it's probably an older PetOverlay build. Close it and rebuild PetOverlay.",
+                    },
+                ],
+            };
+    }
+}
+
+server.registerTool(
+    "summon",
+    {
+        title: "Summon Claudy",
+        description:
+            "Bring this session's Claudy desktop pet on screen (the same pet ask_user prompts appear on). " +
+            "Launches it in the middle of the screen if it isn't running; if it already is, no second pet is " +
+            "started - it walks to the middle and says it's already here (or stays put if the user fenced it in). " +
+            "Only call this when the user asks for Claudy.",
+        inputSchema: {},
+    },
+    async () => summonPet()
+);
+
+// Shows up in Claude Code as a slash command (/mcp__ask-user__summon).
+server.registerPrompt(
+    "summon",
+    {
+        title: "Summon Claudy",
+        description: "Bring this session's Claudy pet on screen",
+    },
+    () => ({
+        messages: [
+            {
+                role: "user",
+                content: {
+                    type: "text",
+                    text:
+                        "Call the ask-user `summon` tool now to bring this session's Claudy on screen. " +
+                        "Then reply with one short line saying what it reported. Do nothing else.",
+                },
+            },
+        ],
+    })
 );
 
 const transport = new StdioServerTransport();
