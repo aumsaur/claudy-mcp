@@ -711,6 +711,36 @@ menu in a browser window behind it. Verify the target under the cursor with
 `WindowFromPoint` before pressing a synthetic button, or skip the mouse and
 capture the window rect only.
 
+## 12. Spontaneous wander rework — DONE 2026-08-27
+
+Landed in the same commit as #11 but a separate, unrelated fix - don't
+conflate the two when reading git log. "Wandering" had meant a 25-50s coin
+flip that called `StartFollowCursor()` under a different name; if the cursor
+happened to already be near the pet (or not moving), that produced zero
+displacement, so a pet left alone for a while read as frozen rather than
+idle. There was no actual stroll-on-its-own behavior.
+
+New `PetMode.Wandering` + `StartWander()`: picks a point at a random angle
+and 90-290px distance from the pet's current position, clamped to
+`SystemParameters.WorkArea` so it can't wander off-screen. If clamping
+collapses the target back near the start (within 20px total, e.g. rolled a
+heading while already pinned in a screen corner), the roll is skipped rather
+than walking a near-zero distance for the full interval. `Tick()`'s
+`Wandering` case is one line - `StepToward(_wanderTarget, arrivalMode:
+PetMode.Idle)` - the same arrival mechanism follow-cursor and every other
+walk-to-target mode already uses.
+
+`MaybeSpontaneousWander()` now rolls every 12-26s (was 25-50s) among three
+outcomes: 25% visit the cursor (`StartFollowCursor`, 4-8s, unchanged
+behavior), 60% `StartWander()`, 15% a deliberate no-op pause - kept
+intentionally, since moving on every single check reads as restless rather
+than alive.
+
+Not verified live in this session (no screenshot/automation check for this
+specific item); the change is small and mirrors the already-proven
+`StepToward`/`arrivalMode` pattern used elsewhere, but if a future "pet looks
+stuck" report comes in, check here first before assuming it's a new bug.
+
 ## 13. Lamp crewmate skin — DONE 2026-10-11
 
 Third skin, `Assets/claudy/skins/lamp/` (menu tooltip "lamp"): an Among Us
