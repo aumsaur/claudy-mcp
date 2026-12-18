@@ -963,3 +963,63 @@ there is one.
   `mouse_event`, after checking with `WindowFromPoint` that the overlay was
   under the cursor). The rectangle came back exactly as dragged and the overlay
   closed. Not yet drawn by hand inside the real pet.
+
+## 18. Patpat + Codex — DONE 2026-12-18
+
+Two user asks: replace the petting reaction with the petpet ("patpat") meme,
+and make Claudy usable from ChatGPT/Codex.
+
+**Patpat.** Same trigger as before (rub the cursor back and forth, 3
+reversals), new reaction: a gloved hand pats the head, the pet squashes with
+each pat, and it goes on for as long as the rubbing does. The old one was a
+bounce and a heart on a 2s cooldown.
+
+- `PatHand` (window) draws the hand, `MainWindow` owns the timing (`TickPat`,
+  60ms a beat, 5 beats). `PatHand.Beats` is the whole animation: squash and
+  hand height per beat. Art is our own drawing, `art/pathand.px.js`, built with
+  pxl into `Assets/pat/` (which needed its own csproj glob).
+- **The squash has its own transform** (`PatSquash` on `PetImage`).
+  `BodyScale` is rewritten by `AnimateIdleBobAndSquish` every tick and scales
+  around the middle, which would lift the feet.
+- **The hand must be click-through at OS level**: it sits under the cursor
+  that's doing the rubbing. `FenceWindow`'s `WS_EX_TRANSPARENT` code moved to
+  `ClickThrough.cs` and both use it.
+- **Keeping going is read off the real cursor, not mouse events.** The squash
+  pulls the head out from under the cursor every beat, and WPF can raise moves
+  for a cursor that isn't moving.
+- Head and feet are measured from the sprite's pixels (`MeasureArt`), so a new
+  skin needs no numbers. Median top edge over the middle third, so an antenna
+  or a floating heart doesn't count as the head.
+- The pet stands still while patted (so a ball in flight pauses too, as it does
+  under a prompt). Casual bubbles move up to clear the hand; prompts stay put.
+- A sibling's poke is a different gesture and is unchanged.
+- **Verified** with the in-process harness (#15) and a real cursor, all checks
+  passing: starts on a rub, never drops out in 4s of rubbing, hand drawn over
+  the cursor but never the window under it, stops 0.8s after the cursor does
+  while still on the pet, drag ends it, works with a question open. All 5
+  skins x 5 beats checked by screenshot.
+
+**Codex.** `index.js` already worked as it was; what it needed:
+
+- `codex mcp add ask-user -- node <path>` plus `tool_timeout_sec = 3700`.
+  **Codex CLI 0.177.4 cuts a tool call off at 300s** (measured: a 320s call
+  fails by default and passes with the setting; OpenAI's docs say 60s). That's
+  exactly `ask_user`'s own default wait.
+- Cards said "Claude asks" whoever was asking. `index.js` now sends `asker`,
+  from the MCP client's name (Codex calls itself `codex-mcp-client`); the pet
+  and `prompt.ps1` show it. A pet built before this ignores the field.
+- Tool annotations: without them Codex wants approval for every call (measured:
+  a bare tool is refused in `codex exec`), which defeats a pet that asks on
+  screen. `ask_user` is marked read-only, `summon` non-destructive.
+- **Verified** with a real `codex exec`: `summon` and `ask_user` both worked,
+  and the pet took the name of the folder Codex was started in. Codex kills the
+  pet along with the session, so `Unpublish` never runs: `ReadOthers` now
+  deletes `ClaudyPets` entries older than a minute, or they would pile up in a
+  folder every pet reads 3x a second. The killed pet's tray icon also lingers
+  until the mouse passes over it, which the pet can't do anything about.
+- The VS Code extension's bundled Codex lists `ask-user` from the same config,
+  but no question was asked through the extension itself. The ChatGPT desktop
+  app isn't installed here; OpenAI's docs say it shares that config too. ChatGPT on the
+  web can't work: it doesn't read that config, and a remote server would have
+  to reach back into this desktop.
+- Pulse still shows Claude Code's numbers on a Codex session's pet.

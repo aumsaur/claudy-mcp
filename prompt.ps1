@@ -44,7 +44,7 @@ $stack = New-Object System.Windows.Controls.StackPanel
 $border.Child = $stack
 
 $title = New-Object System.Windows.Controls.TextBlock
-$title.Text = "Claude asks"
+$title.Text = if ($req.asker) { "$($req.asker) asks" } else { "Claude asks" }
 $title.Foreground = [System.Windows.Media.Brushes]::Gray
 $title.FontSize = 11
 $title.Margin = New-Object System.Windows.Thickness(0, 0, 0, 6)

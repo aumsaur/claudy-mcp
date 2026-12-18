@@ -25,6 +25,7 @@ public partial class PromptWindow : Window
         _followTarget = followTarget;
         _sideOffset = (Random.Shared.NextDouble() - 0.5) * 40;
         QuestionText.Text = request.Question;
+        if (!string.IsNullOrWhiteSpace(request.Asker)) AskerText.Text = Title = $"{request.Asker} asks";
 
         switch (request.Kind)
         {

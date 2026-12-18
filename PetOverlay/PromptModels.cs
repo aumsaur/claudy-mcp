@@ -14,6 +14,10 @@ public class PromptRequest
     [JsonPropertyName("fresh")]
     public bool Fresh { get; set; }
 
+    // Who the card says is asking ("Claude", "Codex"); absent means Claude.
+    [JsonPropertyName("asker")]
+    public string? Asker { get; set; }
+
     [JsonPropertyName("question")]
     public string Question { get; set; } = "";
 

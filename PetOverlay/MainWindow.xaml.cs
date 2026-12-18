@@ -2,6 +2,7 @@
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Forms = System.Windows.Forms;
@@ -50,7 +51,17 @@ public partial class MainWindow : Window
     private SkinDef _currentSkin = null!;
     private readonly Dictionary<string, SkinDef> _skins = new(StringComparer.OrdinalIgnoreCase); // "Base" + anything found under skins/
     private readonly string? _savedSkinName; // this folder's last pick, applied once LoadSprites() has the skins
+
+    // Patting: non-null _patHand means one is under way, and the pet holds still.
     private readonly List<(DateTime Time, double X)> _patSamples = new();
+    private readonly DispatcherTimer _patTimer;
+    private PatHand? _patHand;
+    private int _patBeat;
+    private double _patHeadTop; // both measured off the sprite, in PetImage units
+    private double _patFoot;
+    private Point _patCursor;
+    private DateTime _patUntil = DateTime.MinValue;
+
     private readonly Random _rng = new();
 
     // Expression overlay on top of the plain directional sprite: talking (driven
@@ -118,7 +129,6 @@ public partial class MainWindow : Window
     private DateTime _nextWanderCheck = DateTime.MinValue;
     private DateTime _nextMoodCheck = DateTime.MinValue;
     private DateTime _alertUntil = DateTime.MinValue;
-    private DateTime _lastPatTrigger = DateTime.MinValue;
 
     private Point _restPosition;
     private Point _wanderTarget;
@@ -174,6 +184,9 @@ public partial class MainWindow : Window
         _tickTimer.Tick += (_, _) => Tick();
         _tickTimer.Start();
 
+        _patTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(60) };
+        _patTimer.Tick += (_, _) => TickPat();
+
         CreateTrayIcon();
 
         _pipeServer = new PipeServer(pipeName, HandlePipeRequestAsync);
@@ -183,6 +196,8 @@ public partial class MainWindow : Window
         {
             _pipeServer.Stop();
             _trayIcon?.Dispose();
+            _patTimer.Stop();
+            _patHand?.Close();
             _toyMarker?.Close();
             _ballMarker?.Close();
             _foodMarker?.Close();
@@ -356,6 +371,7 @@ public partial class MainWindow : Window
         CheckParentAlive();
 
         if (_activeBubble is PromptWindow) return; // freeze movement while a real question is pending
+        if (_patHand != null) return; // and while being patted, or it would walk out from under the hand
 
         if (WalkBackIntoFence()) return;
 
@@ -692,6 +708,17 @@ public partial class MainWindow : Window
 
     private void AnimateIdleBobAndSquish()
     {
+        if (_patHand != null)
+        {
+            // The pat does the squashing; a bob on top would slide the head around
+            // under the hand.
+            BodyBob.Y = 0;
+            BodyScale.ScaleX = 1;
+            BodyScale.ScaleY = 1;
+            ApplySprite();
+            return;
+        }
+
         bool alert = DateTime.UtcNow < _alertUntil;
         double amplitude = alert ? 8 : 4;
         double speed = alert ? 0.35 : 0.12;
@@ -772,7 +799,7 @@ public partial class MainWindow : Window
         _expressionMood = mood;
         _expressionUntil = DateTime.UtcNow.Add(duration);
         // Expression art is only drawn front-facing, so turn to face the viewer
-        // whenever one shows (petting, moods, interaction reactions) instead of
+        // whenever one shows (patting, moods, interaction reactions) instead of
         // risking it appearing sideways mid-walk.
         _facing = "south";
         ApplySprite();
@@ -1118,6 +1145,15 @@ public partial class MainWindow : Window
 
     private Point GetPetAnchorPoint() => new(Left + (Width / 2), Top + BodyBob.Y);
 
+    // Casual bubbles make room for the patting hand. Prompts don't: their buttons
+    // shouldn't move while someone might be reaching for them.
+    private Point GetBubbleAnchorPoint()
+    {
+        var p = GetPetAnchorPoint();
+        if (_patHand != null) p.Y = Math.Min(p.Y, PatHeadTop(1) - PatHand.Reach);
+        return p;
+    }
+
     // Below the sprite's feet, not above the head - the badge's top edge sits here.
     private Point GetNameplateAnchorPoint() => new(Left + (Width / 2), Top + Height - 10);
 
@@ -1130,8 +1166,9 @@ public partial class MainWindow : Window
 
         if (mood != null) SetExpression(mood, duration + TimeSpan.FromMilliseconds(300));
 
-        var anchor = new Rect(Left, Top, Width, Height);
-        var bubble = new InfoBubble(text, anchor, duration, GetPetAnchorPoint);
+        var anchorTop = Math.Min(Top, GetBubbleAnchorPoint().Y);
+        var anchor = new Rect(Left, anchorTop, Width, Top + Height - anchorTop);
+        var bubble = new InfoBubble(text, anchor, duration, GetBubbleAnchorPoint);
         bubble.Closed += (_, _) =>
         {
             if (ReferenceEquals(_activeBubble, bubble)) _activeBubble = null;
@@ -1350,10 +1387,12 @@ public partial class MainWindow : Window
         return await prompt!.ResultTask;
     }
 
-    // ---- pat detection (local mouse move over the pet, no P/Invoke needed) ----
+    // ---- patting (rub the cursor back and forth over the pet) ----
 
     private void OnPetMouseMove(object sender, MouseEventArgs e)
     {
+        if (_patHand != null || _dragging) return; // TickPat follows the cursor from here
+
         var pos = e.GetPosition(this);
         var now = DateTime.UtcNow;
         _patSamples.Add((now, pos.X));
@@ -1362,13 +1401,10 @@ public partial class MainWindow : Window
             _patSamples.RemoveAt(0);
         }
 
-        if (now - _lastPatTrigger < TimeSpan.FromSeconds(2)) return;
-
         if (CountReversals(_patSamples, minDelta: 6) >= 3)
         {
-            _lastPatTrigger = now;
             _patSamples.Clear();
-            TriggerPatReaction();
+            StartPat();
         }
     }
 
@@ -1390,10 +1426,116 @@ public partial class MainWindow : Window
         return reversals;
     }
 
-    private void TriggerPatReaction()
+    private void StartPat()
     {
-        Bounce();
+        if (_patHand != null) return;
+
+        // A stroll or the walk home is dropped rather than resumed afterwards;
+        // anything with a point to it (food, a ball, a summon) carries on.
+        if (_mode is PetMode.Wandering or PetMode.ReturningHome) _mode = PetMode.Idle;
+
+        // First, so the measurements come off the sprite the hand will be patting.
+        SetExpression("happy", TimeSpan.FromMilliseconds(400));
+        if (PetImage.Source is not BitmapSource art) return; // sprites not loaded yet
+        (_patHeadTop, _patFoot) = MeasureArt(art);
+
+        _patHand = new PatHand();
+        _patBeat = 0;
+        _patCursor = GetGlobalCursorPos();
+        _patUntil = DateTime.UtcNow.AddSeconds(1.2); // a few pats even for a quick rub
+        ShowPatBeat();
+        _patHand.Show();
+        _patTimer.Start();
         TryShowCasualBubble("💕", TimeSpan.FromSeconds(1.8), "happy");
+    }
+
+    // Patting lasts as long as the rubbing does. That's read off the real cursor, not
+    // mouse events: the squash pulls the head out from under the cursor every beat,
+    // and WPF also raises moves for a still cursor when what's under it changes.
+    private void TickPat()
+    {
+        var now = DateTime.UtcNow;
+        var cursor = GetGlobalCursorPos();
+        var reach = new Rect(Left, Top - 30, Width, Height + 30); // up to about the hand
+        if (reach.Contains(cursor) && (cursor - _patCursor).Length >= 2)
+        {
+            _patCursor = cursor;
+            var until = now.AddSeconds(0.5);
+            if (_patUntil < until) _patUntil = until;
+        }
+
+        // Ends on the last beat, hand lifting, rather than vanishing mid-squash.
+        if (_dragging || (now >= _patUntil && _patBeat == PatHand.Beats.Length - 1))
+        {
+            EndPat();
+            return;
+        }
+
+        _patBeat = (_patBeat + 1) % PatHand.Beats.Length;
+        SetExpression("happy", TimeSpan.FromMilliseconds(400));
+        ShowPatBeat();
+        if (_activeBubble == null) TryShowCasualBubble("💕", TimeSpan.FromSeconds(1.8), "happy");
+    }
+
+    private void ShowPatBeat()
+    {
+        var beat = PatHand.Beats[_patBeat];
+        PatSquash.CenterX = PetImage.Width / 2;
+        PatSquash.CenterY = _patFoot;
+        PatSquash.ScaleX = beat.SquashX;
+        PatSquash.ScaleY = beat.SquashY;
+        _patHand!.Pose(_patBeat, new Point(Left + (Width / 2), PatHeadTop(beat.SquashY)));
+    }
+
+    // Where the top of the head is on screen at a given squash.
+    private double PatHeadTop(double squashY) =>
+        Top + ((Height - PetImage.Height) / 2) + _patFoot - ((_patFoot - _patHeadTop) * squashY);
+
+    private void EndPat()
+    {
+        if (_patHand == null) return;
+
+        _patTimer.Stop();
+        _patHand.Close();
+        _patHand = null;
+        PatSquash.ScaleX = 1;
+        PatSquash.ScaleY = 1;
+        _phase = 0; // the bob picks up from where the pat held it
+
+        // Savour it for a moment instead of strolling off on the next tick.
+        var hold = DateTime.UtcNow.AddSeconds(3);
+        if (_nextWanderCheck < hold) _nextWanderCheck = hold;
+        if (_nextSocialCheck < hold) _nextSocialCheck = hold;
+    }
+
+    // Skins differ in height and stance, so find the head and feet from the pixels.
+    // The head is the median top edge across the middle third: that ignores an
+    // antenna, a tuft or a floating heart, and lands between a cat's ears.
+    private (double HeadTop, double Foot) MeasureArt(BitmapSource art)
+    {
+        var bgra = new FormatConvertedBitmap(art, PixelFormats.Bgra32, null, 0);
+        int w = bgra.PixelWidth, h = bgra.PixelHeight;
+        var pixels = new byte[w * h * 4];
+        bgra.CopyPixels(pixels, w * 4, 0);
+
+        var tops = new List<int>();
+        var foot = 0;
+        for (var x = 0; x < w; x++)
+        {
+            var top = -1;
+            for (var y = 0; y < h; y++)
+            {
+                if (pixels[(((y * w) + x) * 4) + 3] <= 40) continue;
+                if (top < 0) top = y;
+                foot = Math.Max(foot, y + 1);
+            }
+            if (top >= 0 && x >= w / 3 && x < w * 2 / 3) tops.Add(top);
+        }
+        if (tops.Count == 0) return (0, PetImage.Height);
+
+        tops.Sort();
+        var unit = PetImage.Height / h;
+        return (tops[tops.Count / 2] * unit, foot * unit);
     }
 
     // ---- global cursor position (only needed for follow-pointer) ----
@@ -1444,6 +1586,7 @@ public partial class MainWindow : Window
 
     private void ShowRadialMenu()
     {
+        EndPat(); // the ring opens right where the hand is
         var center = new Point(Left + (Width / 2), Top + (Height / 2));
         var menuIconsDir = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "icons", "menu");
         var ballSprite = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "toys", "ball.png");

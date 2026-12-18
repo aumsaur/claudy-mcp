@@ -1,7 +1,5 @@
-using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Shapes;
 
@@ -9,10 +7,8 @@ namespace PetOverlay;
 
 // The pen the pet is kept in: wooden rails along the fenced rectangle with posts
 // spaced around them. Purely visual - the confinement itself is MainWindow's
-// clamping. Fully click-through (WS_EX_TRANSPARENT), since it sits Topmost over
-// whatever the user is working in and a rail that ate clicks would be a trap;
-// IsHitTestVisible alone only stops WPF handling input, the OS still routes
-// clicks on painted pixels of a layered window to it.
+// clamping. Fully click-through, since it sits Topmost over whatever the user is
+// working in and a rail that ate clicks would be a trap.
 public partial class FenceWindow : Window
 {
     private const double Overhang = 8; // posts straddle the edge, so pad the window to fit them
@@ -40,12 +36,7 @@ public partial class FenceWindow : Window
         AddRail(3.5, Wood);
         AddPosts();
 
-        SourceInitialized += (_, _) =>
-        {
-            var hwnd = new WindowInteropHelper(this).Handle;
-            var ex = GetWindowLong(hwnd, GwlExStyle);
-            SetWindowLong(hwnd, GwlExStyle, ex | WsExTransparent | WsExToolWindow | WsExNoActivate);
-        };
+        ClickThrough.Apply(this);
     }
 
     private void AddRail(double thickness, Brush stroke)
@@ -110,15 +101,4 @@ public partial class FenceWindow : Window
         b.Freeze();
         return b;
     }
-
-    private const int GwlExStyle = -20;
-    private const int WsExTransparent = 0x20;
-    private const int WsExToolWindow = 0x80;
-    private const int WsExNoActivate = 0x08000000;
-
-    [DllImport("user32.dll")]
-    private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
-
-    [DllImport("user32.dll")]
-    private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
 }

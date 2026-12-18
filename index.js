@@ -18,7 +18,7 @@ const PET_EXE =
     path.join(__dirname, "PetOverlay", "bin", "Release", "net10.0-windows", "PetOverlay.exe");
 const DEFAULT_TIMEOUT_SECONDS = 300;
 
-// One pipe (and one Claudy) per MCP server process, so concurrent Claude sessions
+// One pipe (and one Claudy) per MCP server process, so concurrent agent sessions
 // each get their own pet instead of fighting over a single shared one. Generated
 // once at process startup and reused for every ask_user call in this session.
 const SESSION_ID = randomUUID();
@@ -209,6 +209,16 @@ function runPromptViaPowerShell(request, timeoutSeconds) {
 
 const server = new McpServer({ name: "ask-user", version: "0.1.0" });
 
+// Who the prompt says is asking, from what the connecting client calls itself.
+// The Codex CLI, its IDE extension and the ChatGPT desktop app share one MCP setup.
+function askerName() {
+    const client = server.server.getClientVersion();
+    const name = client?.title || client?.name || "";
+    if (/codex|chatgpt|openai/i.test(`${client?.name} ${client?.title}`)) return "Codex";
+    if (!name || /claude/i.test(name)) return "Claude";
+    return name;
+}
+
 server.registerTool(
     "ask_user",
     {
@@ -244,6 +254,9 @@ server.registerTool(
                 .optional()
                 .describe("Seconds to wait before the prompt auto-dismisses. Default 300 (5 minutes)."),
         },
+        // Accurate, and they matter in Codex: without them it assumes the worst and
+        // asks for approval in the terminal before the pet may ask you anything.
+        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
     async ({ question, kind, options, placeholder, timeoutSeconds }) => {
         const effectiveKind = kind ?? "yesno";
@@ -258,7 +271,14 @@ server.registerTool(
             };
         }
 
-        const payload = { question, kind: effectiveKind, options, placeholder, timeoutSeconds: effectiveTimeout };
+        const payload = {
+            asker: askerName(),
+            question,
+            kind: effectiveKind,
+            options,
+            placeholder,
+            timeoutSeconds: effectiveTimeout,
+        };
 
         let result;
         try {
@@ -358,6 +378,7 @@ server.registerTool(
             "started - it walks to the middle and says it's already here (or stays put if the user fenced it in). " +
             "Only call this when the user asks for Claudy.",
         inputSchema: {},
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     async () => summonPet()
 );

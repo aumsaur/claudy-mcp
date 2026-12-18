@@ -51,6 +51,17 @@ public static class PetRegistry
                 if (string.Equals(file, SelfPath, StringComparison.OrdinalIgnoreCase)) continue;
                 try
                 {
+                    // Clear out the clearly dead: Codex kills the pet with its session, so they'd
+                    // pile up in a folder every pet re-reads constantly. By file time, which also
+                    // catches ones too mangled to parse. Deleting a live pet's by mistake is
+                    // harmless, it rewrites it 4x a second.
+                    if (DateTime.UtcNow - File.GetLastWriteTimeUtc(file) > TimeSpan.FromMinutes(1))
+                    {
+                        File.Delete(file);
+                        File.Delete(Path.ChangeExtension(file, ".inbox.json"));
+                        continue;
+                    }
+
                     var entry = JsonSerializer.Deserialize<PositionEntry>(File.ReadAllText(file));
                     if (entry is null) continue;
                     // Skip entries from processes that died without cleaning up after themselves.

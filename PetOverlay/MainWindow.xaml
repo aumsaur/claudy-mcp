@@ -18,6 +18,11 @@
             </TransformGroup>
         </Grid.RenderTransform>
         <Image x:Name="PetImage" Width="128" Height="128"
-               RenderOptions.BitmapScalingMode="NearestNeighbor"/>
+               RenderOptions.BitmapScalingMode="NearestNeighbor">
+            <!-- Separate from BodyScale, which the idle animation rewrites every tick. -->
+            <Image.RenderTransform>
+                <ScaleTransform x:Name="PatSquash" ScaleX="1" ScaleY="1"/>
+            </Image.RenderTransform>
+        </Image>
     </Grid>
 </Window>

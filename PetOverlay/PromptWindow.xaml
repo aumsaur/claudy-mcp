@@ -16,7 +16,7 @@
             <DropShadowEffect BlurRadius="20" ShadowDepth="4" Opacity="0.4" Color="Black"/>
         </Border.Effect>
         <StackPanel>
-            <TextBlock Text="Claude asks" Foreground="Gray" FontSize="11" Margin="0,0,0,6"/>
+            <TextBlock x:Name="AskerText" Text="Claude asks" Foreground="Gray" FontSize="11" Margin="0,0,0,6"/>
             <TextBlock x:Name="QuestionText" Foreground="White" FontSize="14" TextWrapping="Wrap" Margin="0,0,0,12"/>
             <StackPanel x:Name="ContentPanel"/>
         </StackPanel>
