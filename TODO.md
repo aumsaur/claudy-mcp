@@ -1023,3 +1023,36 @@ bounce and a heart on a 2s cooldown.
   web can't work: it doesn't read that config, and a remote server would have
   to reach back into this desktop.
 - Pulse still shows Claude Code's numbers on a Codex session's pet.
+
+## 19. Crab skin + crab rave — DONE 2026-12-29
+
+Sixth skin, `skins/crab/` (full set, plus `rave_0..7`), and a Rave menu item
+that dances it with six small crabs to a beat.
+
+- **Art**: `art/crab.px.js` (pxl) draws the skin and the small crabs
+  (`Assets/rave/mini_<colour>_<0..7>.png`). Crabs walk sideways, so east/west
+  still face the viewer; only the eyes and the lean say which way it's going.
+  pxl wants Node 22.18+; on older 22.x, importing its `src/node/cli.ts` under
+  `--experimental-strip-types` works.
+- **Beat**: `art/ravebeat.js` synthesises `Assets/rave/beat.wav`. The real "Crab
+  Rave" is copyrighted, so this is an original loop. Its loudness is baked in
+  (`PEAK`), because `SoundPlayer` has no volume control.
+- **Menu item is data-driven**: any skin with `rave_*.png` gets Rave.
+- **Who does what**: `RaveParty` owns the small crabs, the music and the clock;
+  `MainWindow` moves the pet and reads the same clock. `PetMode.Raving` covers
+  the walk over and the dance. The crowd leaving outlives it by a second.
+- **The beat is read once per tick**, before anything is posed. Reading the clock
+  per crab put some of them a frame ahead whenever a frame change fell mid-loop.
+- **One window for the whole crowd** (`RaveCrowd`), and it doesn't move. The first
+  version had a window per crab, and moving six transparent windows every tick
+  took a whole core and halved the pet's own frame rate.
+- **Room**: the pet walks to where three crabs fit on each side. Fenced against
+  a screen edge it can't, so those places move to the other side.
+- **Arrival needs a tolerance**: on a scaled display `Left`/`Top` come back
+  rounded to physical pixels, so an exact comparison may never be true.
+- **What ends it**: the track running out, Stop rave, a click or drag, a question,
+  Follow/Toy/summon/a new fence, or an outfit with no dance. Patting is ignored.
+- **Verified** with an in-process harness (as in #15) at 150% scaling: every one
+  of those endings except Toy and summon, a real question over the pipe,
+  click-through, the crowd in step with the pet, and sound on the Windows
+  output meter. The drag check called `CancelRave` directly, with no real mouse.

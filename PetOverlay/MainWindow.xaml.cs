@@ -21,6 +21,7 @@ public enum PetMode
     Socializing,
     Wandering,
     Summoned, // walking to the middle of the screen after a summon
+    Raving, // from walking to the dance floor until the dance ends
 }
 
 public partial class MainWindow : Window
@@ -61,6 +62,10 @@ public partial class MainWindow : Window
     private double _patFoot;
     private Point _patCursor;
     private DateTime _patUntil = DateTime.MinValue;
+
+    // Rave: outlives PetMode.Raving by the second or so the small crabs take to leave.
+    private RaveParty? _rave;
+    private Point _raveSpot;
 
     private readonly Random _rng = new();
 
@@ -173,6 +178,7 @@ public partial class MainWindow : Window
         // tugging the pet back mid-drag (it walks back in once let go).
         MouseLeftButtonDown += (_, _) =>
         {
+            CancelRave();
             _dragging = true;
             try { DragMove(); }
             finally { _dragging = false; }
@@ -198,6 +204,7 @@ public partial class MainWindow : Window
             _trayIcon?.Dispose();
             _patTimer.Stop();
             _patHand?.Close();
+            _rave?.Close();
             _toyMarker?.Close();
             _ballMarker?.Close();
             _foodMarker?.Close();
@@ -310,30 +317,16 @@ public partial class MainWindow : Window
 
         // Numbered sequence (talk_0.png, talk_1.png, ...) generated together as one
         // animation via PixelLab's animate-character, so the eyes/body stay identical
-        // frame to frame and only the mouth moves - stops as soon as a number is missing.
-        List<BitmapImage>? talkFrames = null;
-        for (var i = 0; ; i++)
-        {
-            var path = System.IO.Path.Combine(dir, $"talk_{i}.png");
-            if (!System.IO.File.Exists(path)) break;
-            talkFrames ??= new List<BitmapImage>();
-            talkFrames.Add(LoadBitmap(path));
-        }
+        // frame to frame and only the mouth moves.
+        var talkFrames = LoadFrames(dir, "talk");
 
         // Per-direction numbered walk cycle (walk_south_0.png, walk_south_1.png, ...),
         // generated as one PixelLab template animation per direction so the gait stays
-        // in phase. Same stop-at-first-gap tolerance as the talk frames.
+        // in phase.
         Dictionary<string, List<BitmapImage>>? walkFrames = null;
         foreach (var direction in new[] { "south", "east", "west", "north" })
         {
-            List<BitmapImage>? cycle = null;
-            for (var i = 0; ; i++)
-            {
-                var path = System.IO.Path.Combine(dir, $"walk_{direction}_{i}.png");
-                if (!System.IO.File.Exists(path)) break;
-                cycle ??= new List<BitmapImage>();
-                cycle.Add(LoadBitmap(path));
-            }
+            var cycle = LoadFrames(dir, $"walk_{direction}");
             if (cycle is null) continue;
             walkFrames ??= new Dictionary<string, List<BitmapImage>>();
             walkFrames[direction] = cycle;
@@ -347,10 +340,25 @@ public partial class MainWindow : Window
             MoodSprites = moodSprites,
             TalkFrames = talkFrames,
             WalkFrames = walkFrames,
+            RaveFrames = LoadFrames(dir, "rave"),
         };
     }
 
-    private static BitmapImage LoadBitmap(string path)
+    // <prefix>_0.png, <prefix>_1.png, ... stopping at the first missing number;
+    // null when there are none.
+    private static List<BitmapImage>? LoadFrames(string dir, string prefix)
+    {
+        List<BitmapImage>? frames = null;
+        for (var i = 0; ; i++)
+        {
+            var path = System.IO.Path.Combine(dir, $"{prefix}_{i}.png");
+            if (!System.IO.File.Exists(path)) return frames;
+            frames ??= new List<BitmapImage>();
+            frames.Add(LoadBitmap(path));
+        }
+    }
+
+    internal static BitmapImage LoadBitmap(string path)
     {
         var bmp = new BitmapImage();
         bmp.BeginInit();
@@ -365,6 +373,7 @@ public partial class MainWindow : Window
 
     private void Tick()
     {
+        TickRaveCrew(); // first: it sets the beat the pet dances to below
         AnimateIdleBobAndSquish();
         _nameplate?.MoveTo(GetNameplateAnchorPoint());
         UpdatePetRegistry();
@@ -377,7 +386,8 @@ public partial class MainWindow : Window
 
         // Skip while actively socializing - the approach logic already stops at a
         // deliberate close distance, and separation would just fight it the whole way.
-        if (_mode != PetMode.Socializing) ApplySeparation();
+        // A raving pet holds its place too, or it would drift out of the line-up.
+        if (_mode is not (PetMode.Socializing or PetMode.Raving)) ApplySeparation();
 
         CheckSocialInbox();
 
@@ -439,6 +449,10 @@ public partial class MainWindow : Window
             case PetMode.Summoned:
                 StepToward(_summonTarget, arrivalMode: PetMode.Idle, speed: 10);
                 if (_mode == PetMode.Idle) CallOutToSummoner("I'm already here! 👋");
+                break;
+
+            case PetMode.Raving:
+                TickRave();
                 break;
 
             case PetMode.Idle:
@@ -708,11 +722,23 @@ public partial class MainWindow : Window
 
     private void AnimateIdleBobAndSquish()
     {
+        BodyBob.X = 0; // only a rave sways
+
         if (_patHand != null)
         {
             // The pat does the squashing; a bob on top would slide the head around
             // under the hand.
             BodyBob.Y = 0;
+            BodyScale.ScaleX = 1;
+            BodyScale.ScaleY = 1;
+            ApplySprite();
+            return;
+        }
+
+        if (_rave is { IsDancing: true } rave)
+        {
+            BodyBob.X = 6 * rave.SwayNow; // the art sways too; more would leave the window
+            BodyBob.Y = -8 * rave.HopNow;
             BodyScale.ScaleX = 1;
             BodyScale.ScaleY = 1;
             ApplySprite();
@@ -733,8 +759,8 @@ public partial class MainWindow : Window
         ApplySprite();
     }
 
-    // Talking (real ask_user conversation) beats a timed mood expression, which
-    // beats the plain directional idle sprite. Only one active source of truth
+    // Talking (real ask_user conversation) beats dancing, which beats a timed mood
+    // expression, which beats the plain directional idle sprite. Only one active source of truth
     // (this method) ever assigns PetImage.Source. Resolves through _currentSkin,
     // falling back to _baseSkin for anything the current skin doesn't define its
     // own version of (expected for the first pass - a skin only needs its own
@@ -754,6 +780,12 @@ public partial class MainWindow : Window
                 _nextTalkFrameFlip = now.AddMilliseconds(180);
             }
             PetImage.Source = talkFrames[_talkFrameIndex];
+            return;
+        }
+
+        if (_rave is { IsDancing: true } rave && _currentSkin.RaveFrames is { } raveFrames)
+        {
+            PetImage.Source = raveFrames[rave.Frame % raveFrames.Count];
             return;
         }
 
@@ -907,6 +939,70 @@ public partial class MainWindow : Window
         _placementOverlay?.Close();
         _placementOverlay = null;
         if (_mode is PetMode.Playing or PetMode.Catching or PetMode.Eating) _mode = PetMode.Idle;
+    }
+
+    // ---- rave (skins with a dance only) ----
+
+    private void ToggleRave()
+    {
+        if (_mode == PetMode.Raving)
+        {
+            _rave?.Leave(); // TickRave sees them off
+            return;
+        }
+        if (_activeBubble is PromptWindow) return; // a question is waiting
+
+        EndAllToys();
+        _rave?.Close(); // the last crowd may still be on its way out
+
+        // Dance where it stands, or as near as leaves room for everyone.
+        var screen = SystemParameters.WorkArea;
+        var room = RaveParty.HalfWidth - (Width / 2);
+        var farRight = screen.Right - Width - room;
+        _raveSpot = ClampToMoveBounds(new Point(
+            Math.Min(Math.Max(Left, screen.Left + room), farRight), Top));
+
+        const double feet = 126; // down from the window's top
+        _rave = new RaveParty(_raveSpot.X + (Width / 2), _raveSpot.Y + feet, screen);
+        _mode = PetMode.Raving;
+        // No mood: the expression would cover the scuttle over.
+        TryShowCasualBubble("Crab rave! 🎉", TimeSpan.FromSeconds(2));
+    }
+
+    // The pet's side of it: get to the spot, wait for the others, dance, go home.
+    private void TickRave()
+    {
+        if (_rave is null || _rave.IsLeaving)
+        {
+            _mode = PetMode.ReturningHome;
+            TryShowCasualBubble("Phew! ✨", TimeSpan.FromSeconds(2));
+            return;
+        }
+        if (_rave.IsDancing) return;
+
+        StepToward(_raveSpot, speed: 9);
+        // Not an exact match: a scaled display rounds Left/Top to whole physical pixels.
+        if ((new Point(Left, Top) - _raveSpot).Length > 2) return;
+
+        _facing = "south";
+        if (_rave.CrewReady) _rave.StartDancing();
+    }
+
+    private void TickRaveCrew()
+    {
+        // Called away mid-rave (a toy, a summon, a new fence): the party's over.
+        if (_mode != PetMode.Raving && _rave is { IsLeaving: false }) CancelRave();
+
+        _rave?.Tick();
+        if (_rave is { IsOver: true }) _rave = null;
+    }
+
+    // Stops everything at once, for when the user needs the pet or the screen.
+    private void CancelRave()
+    {
+        _rave?.Close();
+        _rave = null;
+        if (_mode == PetMode.Raving) _mode = PetMode.Idle;
     }
 
     // ---- throw-and-catch (ball) ----
@@ -1336,7 +1432,7 @@ public partial class MainWindow : Window
         _fenceWindow = fence;
 
         // Outings that would now end at the rails instead of where they were headed.
-        if (_mode is PetMode.Socializing or PetMode.ReturningHome or PetMode.Summoned or PetMode.FollowingCursor)
+        if (_mode is PetMode.Socializing or PetMode.ReturningHome or PetMode.Summoned or PetMode.FollowingCursor or PetMode.Raving)
         {
             _mode = PetMode.Idle;
         }
@@ -1372,6 +1468,7 @@ public partial class MainWindow : Window
             _activeBubble?.Close();
             _renameWindow?.Close();
             _pulseHud?.Close();
+            CancelRave();
             Bounce();
 
             prompt = new PromptWindow(request, GetPetAnchorPoint);
@@ -1428,7 +1525,7 @@ public partial class MainWindow : Window
 
     private void StartPat()
     {
-        if (_patHand != null) return;
+        if (_patHand != null || _mode == PetMode.Raving) return; // too busy dancing
 
         // A stroll or the walk home is dropped rather than resumed afterwards;
         // anything with a point to it (food, a ball, a summon) carries on.
@@ -1648,6 +1745,17 @@ public partial class MainWindow : Window
             },
         };
 
+        // Next to Clothing, since the outfit is what brings it.
+        if (_currentSkin.RaveFrames != null)
+        {
+            items.Insert(4, new RadialItem
+            {
+                SpritePath = RaveParty.IconPath,
+                Tooltip = _mode == PetMode.Raving ? "Stop rave" : "Rave",
+                OnSelect = ToggleRave,
+            });
+        }
+
         var menu = new RadialMenu(center, items);
         menu.Show();
     }
@@ -1743,6 +1851,7 @@ public partial class MainWindow : Window
     {
         if (!_skins.TryGetValue(name, out var skin)) return;
         _currentSkin = skin;
+        if (skin.RaveFrames is null) CancelRave(); // no dance in this outfit
         ApplySprite();
 
         // Remembered per folder like the name; picking Base drops the override

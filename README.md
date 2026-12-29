@@ -21,11 +21,12 @@ A desktop pet overlay that acts as the UI for a human-in-the-loop MCP tool. When
 - Idle animation, 4-direction walking, cursor-follow, and spontaneous wandering.
 - Toys: a ball with slingshot-style throw-and-catch physics, and a food treat — both placed by click after arming from the radial menu.
 - Patting: rub the cursor back and forth over it and a gloved hand pats its head, petpet-meme style — it squashes with every pat and keeps going for as long as you keep rubbing.
+- Crab rave: put on the crab from Clothing and pick Rave. Six small crabs scuttle in and dance with it for about 15 seconds, to an original beat. Picking it again, clicking the pet or a question from the agent stops it.
 - Mood/expression bubbles, and social interactions with other running Claudy instances (hangs out, pranks, pokes).
 - A Minecraft-style nameplate above/below the pet, renameable via the radial menu.
 - A reskin system (`Assets/claudy/skins/<name>/`) for swapping the whole sprite set — first alternate skin is a cat.
 - The name and skin you pick are remembered per project folder (`%APPDATA%\Claudy\prefs.json`), so the next session's pet comes back the same.
-- Right-click radial menu: Follow, Toy, Prompt, Clothing, Pulse, Rename, Fence, Close.
+- Right-click radial menu: Follow, Toy, Prompt, Clothing, Rave (crab only), Pulse, Rename, Fence, Close.
 - Summon: `/mcp__ask-user__summon` brings this session's pet on screen — the same pet its `ask_user` prompts go to. If none is running it appears in the middle of the screen; if one is, no second pet starts — it walks to the middle, faces you and says it's already here (or stays put and calls out if it's fenced in). In Codex, just ask it to summon Claudy.
 - Fence: pick Fence and drag a box to pen the pet in; it walks inside and only wanders there. Too small to fit and it complains and refuses; it fits but is cramped and it sulks. Pick Fence again to take it down.
 - A Pulse HUD radial item showing live Claude Code usage stats (Claude Code only, even on a Codex session's pet).

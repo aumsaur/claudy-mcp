@@ -14,4 +14,5 @@ public class SkinDef
     public Dictionary<string, BitmapImage>? MoodSprites { get; init; }
     public List<BitmapImage>? TalkFrames { get; init; }
     public Dictionary<string, List<BitmapImage>>? WalkFrames { get; init; } // per direction, each a full cycle
+    public List<BitmapImage>? RaveFrames { get; init; } // the dance; having one is what puts Rave in the menu
 }
